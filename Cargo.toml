@@ -3,15 +3,34 @@ name = "physics"
 version = "0.1.0"
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[lib]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 glam = "0.32.1"
-image = "0.25.10"
-miniquad = "0.4.8"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 quad-rand = "0.2.3"
-rayon = "1.12.0"
+wgpu = "31"
 
-[profile.profiling]
-inherits = "release"
-debug = true
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+futures-channel = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "CanvasRenderingContext2d",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "HtmlInputElement",
+    "KeyboardEvent",
+    "Location",
+    "MouseEvent",
+    "Performance",
+    "PointerEvent",
+    "Window",
+] }
+
+[dev-dependencies]
+pollster = "0.4"

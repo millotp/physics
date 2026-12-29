@@ -1,13 +1,13 @@
-//! Obstacle types and the per-scene layout. Owns the static/animated
-//! geometry and the spatial-bin acceleration structure used by the per-particle
-//! collision pass in `physics`.
+//! The obstacles, their starting layout, and editing them. Collision against
+//! them happens in `sim.wgsl`.
 
-use glam::{vec2, Vec2, Vec3};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use crate::physics::{BIN_H, BIN_SIZE, BIN_W, MAX_RADIUS, NUM_BIN};
-use crate::{HEIGHT, WIDTH};
+use glam::{vec2, Vec2};
 
-/// Active obstacle scene. Pick a variant to change the playfield layout.
+use crate::BASE_HEIGHT;
+
+/// Obstacle scene to start with. Pick a variant to change the playfield layout.
 pub const OBSTACLE_SCENE: ObstacleScene = ObstacleScene::Cascade;
 
 /// What static / animated obstacles populate the playfield.
@@ -37,45 +37,278 @@ pub enum ObstacleScene {
     Cascade,
 }
 
-/// Static and animated colliders.
-///
-/// - `Circle` — origin disc.
-/// - `Rect` — oriented box. `axis` is the unit direction of the box's local
-///   +x axis; `half_extents` is half the box width (along `axis`) and half
-///   the box height (along the perpendicular).
-#[derive(Copy, Clone, Debug)]
-pub enum Obstacle {
-    Circle {
-        center: Vec2,
-        radius: f32,
-    },
-    Rect {
-        center: Vec2,
-        axis: Vec2,
-        half_extents: Vec2,
-    },
-}
-
-/// Per-step angular velocity for the rotating bar variants (rad / sim-second).
-/// Stays deterministic since it's tied to the physics step count, not
-/// wall-clock time.
+/// Angular velocity for the rotating bar variants (rad / sim-second).
 const BAR_ANGULAR_VEL: f32 = 5.0;
 
 /// Per-substep push factor for the static obstacle (and the mouse cursor).
 pub const OBSTACLE_PUSH: f32 = 0.1;
 
-/// Per-scene obstacle layout. The `time` argument lets animated scenes (e.g.
-/// rotating bars) parameterise their geometry deterministically against the
-/// caller's `sim_time`. Static scenes ignore `time`.
-pub fn build(scene: ObstacleScene, time: f32) -> Vec<Obstacle> {
-    let cx = WIDTH as f32 * 0.5;
-    let cy = HEIGHT as f32 * 0.5;
+/// Obstacles never throw particles faster than this, in units per substep.
+/// Otherwise anything deep inside an obstacle that was just moved explodes.
+pub const MAX_THROW: f32 = 3.0;
+
+pub const MAX_OBSTACLES: usize = 64;
+
+/// Lengths are relative to a world `BASE_HEIGHT` high, and positions to the
+/// middle of its top edge, so that layouts stay centred and scale with it.
+#[derive(Copy, Clone, Debug)]
+pub struct Obstacle {
+    pub is_bar: bool,
+    pub center: Vec2,
+    /// Half the length and thickness of a bar, or (radius, 0).
+    pub size: Vec2,
+    /// Angular velocity (rad / sim-second).
+    speed: f32,
+    /// Angle at the start of the simulation, and at rest.
+    start_angle: f32,
+    /// Where it is now, on its way to the values above.
+    now: Pose,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct Pose {
+    center: Vec2,
+    size: Vec2,
+    angle: f32,
+}
+
+/// An obstacle in world coordinates.
+#[derive(Copy, Clone, Debug)]
+pub struct Placed {
+    pub is_bar: bool,
+    pub center: Vec2,
+    pub axis: Vec2,
+    pub size: Vec2,
+}
+
+impl Placed {
+    fn distance(&self, point: Vec2) -> f32 {
+        let d = point - self.center;
+        if !self.is_bar {
+            return d.length() - self.size.x;
+        }
+        let local = vec2(d.dot(self.axis), d.dot(self.axis.perp())).abs() - self.size;
+        local.max(Vec2::ZERO).length() + local.max_element().min(0.0)
+    }
+}
+
+impl Obstacle {
+    fn new(is_bar: bool, center: Vec2, size: Vec2, angle: f32, speed: f32) -> Obstacle {
+        let now = Pose {
+            center,
+            size,
+            angle,
+        };
+        Obstacle {
+            is_bar,
+            center,
+            size,
+            speed,
+            start_angle: angle,
+            now,
+        }
+    }
+
+    pub fn circle(center: Vec2, radius: f32) -> Obstacle {
+        Obstacle::new(false, center, vec2(radius, 0.0), 0.0, 0.0)
+    }
+
+    pub fn bar(center: Vec2, half_extents: Vec2, angle: f32, speed: f32) -> Obstacle {
+        Obstacle::new(true, center, half_extents, angle, speed)
+    }
+
+    fn target(&self) -> Pose {
+        Pose {
+            center: self.center,
+            size: self.size,
+            angle: if self.speed == 0.0 {
+                self.start_angle
+            } else {
+                self.now.angle
+            },
+        }
+    }
+
+    fn place(&self, pose: Pose, world: Vec2) -> Placed {
+        let scale = world.y / BASE_HEIGHT;
+        let center = vec2(world.x * 0.5, 0.0) + pose.center * scale;
+        Placed {
+            is_bar: self.is_bar,
+            // The world may have become narrower since it was put there.
+            center: center.clamp(Vec2::ZERO, world),
+            axis: Vec2::from_angle(pose.angle),
+            size: pose.size * scale,
+        }
+    }
+
+    /// Where it is.
+    pub fn placed(&self, world: Vec2) -> Placed {
+        self.place(self.now, world)
+    }
+
+    /// Where it will be once edits are complete.
+    pub fn destination(&self, world: Vec2) -> Placed {
+        self.place(self.target(), world)
+    }
+
+    /// Send it to a point in the world.
+    pub fn move_to(&mut self, point: Vec2, world: Vec2) {
+        let point = point.clamp(Vec2::ZERO, world);
+        self.center = (point - vec2(world.x * 0.5, 0.0)) * BASE_HEIGHT / world.y;
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        if speed == 0.0 && self.speed != 0.0 {
+            // Stop right here.
+            self.start_angle = self.now.angle;
+        }
+        self.speed = speed;
+    }
+
+    /// Angle at rest.
+    pub fn angle(&self) -> f32 {
+        self.start_angle
+    }
+
+    pub fn set_angle(&mut self, angle: f32) {
+        self.start_angle = angle;
+    }
+
+    /// Advance by one substep. Edits complete over `substeps_left`, sweeping
+    /// particles along instead of skipping over them.
+    fn advance(&mut self, dt: f32, substeps_left: usize) {
+        let target = self.target();
+        let t = 1.0 / substeps_left as f32;
+        let now = &mut self.now;
+        now.center = now.center.lerp(target.center, t);
+        now.size = now.size.lerp(target.size, t);
+        if self.speed == 0.0 {
+            now.angle += half_turn(target.angle - now.angle) * t;
+        } else {
+            now.angle = (now.angle + self.speed * dt) % TAU;
+        }
+    }
+}
+
+/// The equivalent angle for a bar, within a quarter turn of zero.
+fn half_turn(angle: f32) -> f32 {
+    (angle + FRAC_PI_2).rem_euclid(PI) - FRAC_PI_2
+}
+
+pub struct Obstacles {
+    list: Vec<Obstacle>,
+    selected: Option<usize>,
+}
+
+impl Obstacles {
+    pub(crate) fn new(scene: ObstacleScene) -> Obstacles {
+        let list = layout(scene);
+        assert!(list.len() <= MAX_OBSTACLES, "too many obstacles in scene");
+        Obstacles {
+            list,
+            selected: None,
+        }
+    }
+
+    pub fn list(&self) -> &[Obstacle] {
+        &self.list
+    }
+
+    /// Put everything at its starting position. Edits are kept.
+    pub(crate) fn restart(&mut self) {
+        for o in &mut self.list {
+            o.now = Pose {
+                center: o.center,
+                size: o.size,
+                angle: o.start_angle,
+            };
+        }
+    }
+
+    pub(crate) fn advance(&mut self, dt: f32, substeps_left: usize) {
+        for o in &mut self.list {
+            o.advance(dt, substeps_left);
+        }
+    }
+
+    /// Complete edits right away, for when the simulation is not running.
+    pub fn settle(&mut self) {
+        for o in &mut self.list {
+            o.now = o.target();
+        }
+    }
+
+    /// Index of the obstacle within `margin` of a point in the world.
+    pub fn find(&self, point: Vec2, world: Vec2, margin: f32) -> Option<usize> {
+        (0..self.list.len())
+            .map(|i| (i, self.list[i].placed(world).distance(point)))
+            .filter(|(_, d)| *d <= margin)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    pub fn select(&mut self, index: Option<usize>) {
+        self.selected = index;
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn selected(&self) -> Option<&Obstacle> {
+        self.list.get(self.selected?)
+    }
+
+    pub fn selected_mut(&mut self) -> Option<&mut Obstacle> {
+        self.list.get_mut(self.selected?)
+    }
+
+    /// Add an obstacle and select it. Does nothing when there are too many.
+    pub fn add(&mut self, obstacle: Obstacle) {
+        if self.list.len() < MAX_OBSTACLES {
+            self.selected = Some(self.list.len());
+            self.list.push(obstacle);
+        }
+    }
+
+    pub fn remove_selected(&mut self) {
+        if let Some(i) = self.selected.take() {
+            self.list.remove(i);
+        }
+    }
+
+    /// The emptiest place around the middle of the world.
+    pub fn free_spot(&self, world: Vec2) -> Vec2 {
+        let half_width = 0.25 * world.x / world.y * BASE_HEIGHT;
+        let room = |p: Vec2| {
+            self.list
+                .iter()
+                .map(|o| p.distance(o.center) - o.size.x)
+                .fold(f32::MAX, f32::min)
+        };
+        (0..11 * 11)
+            .map(|i| {
+                let t = vec2((i % 11) as f32, (i / 11) as f32) / 10.0;
+                vec2(
+                    (t.x * 2.0 - 1.0) * half_width,
+                    (0.25 + 0.5 * t.y) * BASE_HEIGHT,
+                )
+            })
+            .max_by(|a, b| room(*a).total_cmp(&room(*b)))
+            .expect("the grid is not empty")
+    }
+}
+
+fn layout(scene: ObstacleScene) -> Vec<Obstacle> {
+    let cx = 0.0;
+    let cy = BASE_HEIGHT * 0.5;
     match scene {
         ObstacleScene::Single => {
-            vec![Obstacle::Circle {
-                center: vec2(850.0, 600.0),
-                radius: 100.0,
-            }]
+            vec![Obstacle::circle(vec2(250.0, 600.0), 100.0)]
         }
         ObstacleScene::Pachinko => {
             let mut out = Vec::new();
@@ -92,22 +325,18 @@ pub fn build(scene: ObstacleScene, time: f32) -> Vec<Obstacle> {
                 let y = top_y + r as f32 * row_dy;
                 for c in 0..cols {
                     let x = row_x0 + c as f32 * col_dx;
-                    out.push(Obstacle::Circle {
-                        center: vec2(x, y),
-                        radius: 18.0,
-                    });
+                    out.push(Obstacle::circle(vec2(x, y), 18.0));
                 }
             }
             out
         }
         ObstacleScene::RotatingBar => {
-            let ang = time * BAR_ANGULAR_VEL;
-            let axis = vec2(ang.cos(), ang.sin());
-            vec![Obstacle::Rect {
-                center: vec2(cx, cy),
-                axis,
-                half_extents: vec2(280.0, 20.0),
-            }]
+            vec![Obstacle::bar(
+                vec2(cx, cy),
+                vec2(280.0, 20.0),
+                0.0,
+                BAR_ANGULAR_VEL,
+            )]
         }
         ObstacleScene::RotatingCrosses => {
             // 5 crosses: one centre + 4 corners of an inner square.
@@ -125,19 +354,9 @@ pub fn build(scene: ObstacleScene, time: f32) -> Vec<Obstacle> {
             let arm_half = vec2(80.0, 6.0);
             let mut out = Vec::with_capacity(centers.len() * 2);
             for (c, &phase) in centers.iter().zip(phases.iter()) {
-                let ang = time * BAR_ANGULAR_VEL + phase;
-                let axis = vec2(ang.cos(), ang.sin());
-                let perp = vec2(-axis.y, axis.x);
-                out.push(Obstacle::Rect {
-                    center: *c,
-                    axis,
-                    half_extents: arm_half,
-                });
-                out.push(Obstacle::Rect {
-                    center: *c,
-                    axis: perp,
-                    half_extents: arm_half,
-                });
+                for angle in [phase, phase + FRAC_PI_2] {
+                    out.push(Obstacle::bar(*c, arm_half, angle, BAR_ANGULAR_VEL));
+                }
             }
             out
         }
@@ -147,26 +366,17 @@ pub fn build(scene: ObstacleScene, time: f32) -> Vec<Obstacle> {
             (0..n)
                 .map(|k| {
                     let ang = k as f32 * std::f32::consts::TAU / n as f32;
-                    Obstacle::Circle {
-                        center: vec2(cx, cy) + vec2(ang.cos(), ang.sin()) * radius_ring,
-                        radius: 30.0,
-                    }
+                    Obstacle::circle(
+                        vec2(cx, cy) + vec2(ang.cos(), ang.sin()) * radius_ring,
+                        30.0,
+                    )
                 })
                 .collect()
         }
         ObstacleScene::FewCircles => vec![
-            Obstacle::Circle {
-                center: vec2(cx - 250.0, 500.0),
-                radius: 80.0,
-            },
-            Obstacle::Circle {
-                center: vec2(cx + 250.0, 500.0),
-                radius: 80.0,
-            },
-            Obstacle::Circle {
-                center: vec2(cx, 850.0),
-                radius: 110.0,
-            },
+            Obstacle::circle(vec2(cx - 250.0, 500.0), 80.0),
+            Obstacle::circle(vec2(cx + 250.0, 500.0), 80.0),
+            Obstacle::circle(vec2(cx, 850.0), 110.0),
         ],
         ObstacleScene::Cascade => {
             // Multi-stage cascade. Particles drop from the top, hit a
@@ -177,260 +387,71 @@ pub fn build(scene: ObstacleScene, time: f32) -> Vec<Obstacle> {
             let mut out = Vec::with_capacity(11);
 
             // Stage 1: splitter circle, just under the spawn line.
-            out.push(Obstacle::Circle {
-                center: vec2(cx, 220.0),
-                radius: 55.0,
-            });
+            out.push(Obstacle::circle(vec2(cx, 220.0), 55.0));
 
             // Stage 2: V-funnel made of two static angled rects. Each arm
             // is tilted ~25° toward the centre so particles slide inward.
             let arm_angle: f32 = 0.45;
-            let arm_axis_l = vec2(arm_angle.cos(), arm_angle.sin());
-            let arm_axis_r = vec2(arm_angle.cos(), -arm_angle.sin());
             let arm_half = vec2(150.0, 10.0);
-            out.push(Obstacle::Rect {
-                center: vec2(cx - 200.0, 360.0),
-                axis: arm_axis_l,
-                half_extents: arm_half,
-            });
-            out.push(Obstacle::Rect {
-                center: vec2(cx + 200.0, 360.0),
-                axis: arm_axis_r,
-                half_extents: arm_half,
-            });
+            out.push(Obstacle::bar(
+                vec2(cx - 200.0, 360.0),
+                arm_half,
+                arm_angle,
+                0.0,
+            ));
+            out.push(Obstacle::bar(
+                vec2(cx + 200.0, 360.0),
+                arm_half,
+                -arm_angle,
+                0.0,
+            ));
 
             // Stage 3: rotating paddle in the middle. Slower than the
             // historical RotatingBar so particles can interact properly.
-            let ang1 = time * (BAR_ANGULAR_VEL * 0.7);
-            out.push(Obstacle::Rect {
-                center: vec2(cx, 520.0),
-                axis: vec2(ang1.cos(), ang1.sin()),
-                half_extents: vec2(170.0, 14.0),
-            });
+            out.push(Obstacle::bar(
+                vec2(cx, 520.0),
+                vec2(170.0, 14.0),
+                0.0,
+                BAR_ANGULAR_VEL * 0.7,
+            ));
 
             // Stage 4: flanking circles that catch particles thrown
             // outward by the paddle and redirect them back inward.
-            out.push(Obstacle::Circle {
-                center: vec2(cx - 320.0, 660.0),
-                radius: 60.0,
-            });
-            out.push(Obstacle::Circle {
-                center: vec2(cx + 320.0, 660.0),
-                radius: 60.0,
-            });
+            out.push(Obstacle::circle(vec2(cx - 320.0, 660.0), 60.0));
+            out.push(Obstacle::circle(vec2(cx + 320.0, 660.0), 60.0));
 
             // Stage 5: chevron of two angled rects that narrow the flow
             // again toward the centre, this time pointing slightly
             // outward at the top so they form an inverted-V mouth.
             let chev_angle: f32 = -0.45;
-            let chev_axis_l = vec2(chev_angle.cos(), chev_angle.sin());
-            let chev_axis_r = vec2(chev_angle.cos(), -chev_angle.sin());
             let chev_half = vec2(140.0, 10.0);
-            out.push(Obstacle::Rect {
-                center: vec2(cx - 180.0, 800.0),
-                axis: chev_axis_l,
-                half_extents: chev_half,
-            });
-            out.push(Obstacle::Rect {
-                center: vec2(cx + 180.0, 800.0),
-                axis: chev_axis_r,
-                half_extents: chev_half,
-            });
+            out.push(Obstacle::bar(
+                vec2(cx - 180.0, 800.0),
+                chev_half,
+                chev_angle,
+                0.0,
+            ));
+            out.push(Obstacle::bar(
+                vec2(cx + 180.0, 800.0),
+                chev_half,
+                -chev_angle,
+                0.0,
+            ));
 
             // Stage 6: second rotating paddle, counter-rotating against
             // the first (negative angular velocity, slight phase) for
             // visual contrast.
-            let ang2 = -time * (BAR_ANGULAR_VEL * 0.55) + 0.9;
-            out.push(Obstacle::Rect {
-                center: vec2(cx, 940.0),
-                axis: vec2(ang2.cos(), ang2.sin()),
-                half_extents: vec2(160.0, 14.0),
-            });
+            out.push(Obstacle::bar(
+                vec2(cx, 940.0),
+                vec2(160.0, 14.0),
+                0.9,
+                -BAR_ANGULAR_VEL * 0.55,
+            ));
 
             // Stage 7: final big deflector near the bottom.
-            out.push(Obstacle::Circle {
-                center: vec2(cx, 1080.0),
-                radius: 75.0,
-            });
+            out.push(Obstacle::circle(vec2(cx, 1080.0), 75.0));
 
             out
         }
     }
-}
-
-/// Whether a scene needs its obstacle list rebuilt every step (rotating
-/// bars, swept colliders) or whether the layout is static.
-pub fn scene_is_animated(scene: ObstacleScene) -> bool {
-    matches!(
-        scene,
-        ObstacleScene::RotatingBar | ObstacleScene::RotatingCrosses | ObstacleScene::Cascade
-    )
-}
-
-/// World-space axis-aligned bounding box for an obstacle, expanded by `pad`.
-/// We pad by `MAX_RADIUS` when registering into the per-bin buckets so a
-/// particle's centre-bin lookup covers every obstacle it can possibly touch.
-fn aabb(obs: &Obstacle, pad: f32) -> (Vec2, Vec2) {
-    match *obs {
-        Obstacle::Circle { center, radius } => {
-            let r = radius + pad;
-            (center - Vec2::splat(r), center + Vec2::splat(r))
-        }
-        Obstacle::Rect {
-            center,
-            axis,
-            half_extents,
-        } => {
-            // World-axis projection of an OBB: `|axis_x| * hx + |perp_x| * hy`
-            // gives the half-extent along world X, similarly for Y.
-            let perp = vec2(-axis.y, axis.x);
-            let extent = vec2(
-                axis.x.abs() * half_extents.x + perp.x.abs() * half_extents.y,
-                axis.y.abs() * half_extents.x + perp.y.abs() * half_extents.y,
-            );
-            let pad_v = Vec2::splat(pad);
-            (center - extent - pad_v, center + extent + pad_v)
-        }
-    }
-}
-
-/// (Re)populate `bins` so each cell lists the obstacles whose padded AABB
-/// covers it. Cheap: O(sum of bins covered by obstacles), which for our
-/// scenes is a few thousand at most. Called once at construction (static
-/// scenes) or once per step (animated scenes), well outside the hot loop.
-pub fn rebuild_bins(obstacles: &[Obstacle], bins: &mut [Vec<u32>]) {
-    debug_assert_eq!(bins.len(), NUM_BIN);
-    for b in bins.iter_mut() {
-        b.clear();
-    }
-    let inv_bin = 1.0 / BIN_SIZE as f32;
-    let bin_w = BIN_W as i32;
-    let bin_h = BIN_H as i32;
-    for (i, obs) in obstacles.iter().enumerate() {
-        let (lo, hi) = aabb(obs, MAX_RADIUS);
-        let x0 = (lo.x * inv_bin).floor() as i32;
-        let y0 = (lo.y * inv_bin).floor() as i32;
-        let x1 = (hi.x * inv_bin).floor() as i32;
-        let y1 = (hi.y * inv_bin).floor() as i32;
-        let x0 = x0.clamp(0, bin_w - 1);
-        let y0 = y0.clamp(0, bin_h - 1);
-        let x1 = x1.clamp(0, bin_w - 1);
-        let y1 = y1.clamp(0, bin_h - 1);
-        for bx in x0..=x1 {
-            let col = (bx as usize) * BIN_H;
-            for by in y0..=y1 {
-                bins[col + by as usize].push(i as u32);
-            }
-        }
-    }
-}
-
-/// Resolve a single obstacle against a particle at `np` (radius `r`).
-/// Returns the corrected position; called once per obstacle per particle.
-pub fn resolve(np: Vec2, r: f32, obs: &Obstacle) -> Vec2 {
-    match *obs {
-        Obstacle::Circle {
-            center,
-            radius: obs_r,
-        } => {
-            let v = np - center;
-            let dist2 = v.length_squared();
-            let min_dist = r + obs_r;
-            if dist2 < min_dist * min_dist && dist2 > 0.0 {
-                let dist = dist2.sqrt();
-                let n = v / dist;
-                np - n * OBSTACLE_PUSH * (dist - min_dist)
-            } else {
-                np
-            }
-        }
-        Obstacle::Rect {
-            center,
-            axis,
-            half_extents,
-        } => {
-            // OBB-vs-disc: transform the particle into rectangle-local space,
-            // clamp to the box AABB to find the closest point, then push out
-            // along the local-space contact normal (rotated back to world).
-            let perp = vec2(-axis.y, axis.x);
-            let d = np - center;
-            let lx = d.dot(axis);
-            let ly = d.dot(perp);
-            let cx = lx.clamp(-half_extents.x, half_extents.x);
-            let cy = ly.clamp(-half_extents.y, half_extents.y);
-            let dx = lx - cx;
-            let dy = ly - cy;
-            let dist2_local = dx * dx + dy * dy;
-
-            if dist2_local > 0.0 {
-                // Particle centre is outside the box: standard push.
-                if dist2_local >= r * r {
-                    return np;
-                }
-                let dist = dist2_local.sqrt();
-                let nx_local = dx / dist;
-                let ny_local = dy / dist;
-                let push = OBSTACLE_PUSH * (dist - r);
-                let n_world = axis * nx_local + perp * ny_local;
-                np - n_world * push
-            } else {
-                // Particle centre is inside the box: there's no contact normal
-                // from the clamp, so push out along the nearest face.
-                let pen_x = half_extents.x - lx.abs();
-                let pen_y = half_extents.y - ly.abs();
-                let (nx_local, ny_local, pen) = if pen_x < pen_y {
-                    (lx.signum(), 0.0, pen_x)
-                } else {
-                    (0.0, ly.signum(), pen_y)
-                };
-                let push = OBSTACLE_PUSH * (pen + r);
-                let n_world = axis * nx_local + perp * ny_local;
-                np + n_world * push
-            }
-        }
-    }
-}
-
-/// Per-instance attributes for the oriented-rect render pipeline. Layout
-/// matches the vertex shader's three `vec2` attributes, packed sequentially
-/// so the buffer can be uploaded as a slice of `RectInstance`.
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct RectInstance {
-    pub center: Vec2,
-    pub axis: Vec2,
-    pub half_extents: Vec2,
-}
-
-/// Renderable circle list. Each entry is `(center.xy, radius)` packed into
-/// a `Vec3` for the existing instanced-circle pipeline. Rects are skipped —
-/// they go through `rects_for` and a separate pipeline.
-pub fn circles_for(obstacles: &[Obstacle]) -> Vec<Vec3> {
-    obstacles
-        .iter()
-        .filter_map(|obs| match *obs {
-            Obstacle::Circle { center, radius } => Some(center.extend(radius)),
-            Obstacle::Rect { .. } => None,
-        })
-        .collect()
-}
-
-/// Renderable rect list, ready to upload as a `BufferSource::slice` into the
-/// oriented-rect pipeline's per-instance buffer.
-pub fn rects_for(obstacles: &[Obstacle]) -> Vec<RectInstance> {
-    obstacles
-        .iter()
-        .filter_map(|obs| match *obs {
-            Obstacle::Rect {
-                center,
-                axis,
-                half_extents,
-            } => Some(RectInstance {
-                center,
-                axis,
-                half_extents,
-            }),
-            Obstacle::Circle { .. } => None,
-        })
-        .collect()
 }

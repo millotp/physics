@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>physics</title>
+    <link data-trunk rel="rust" data-wasm-opt="0" />
+    <style>
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: #000;
+        color: #d0d0d8;
+        font: 12px ui-monospace, monospace;
+      }
+      #view {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        height: 100dvh;
+        touch-action: none;
+      }
+      #view.over {
+        cursor: move;
+      }
+      #view.handle {
+        cursor: pointer;
+      }
+      #gizmo {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        fill: #fff;
+        stroke: #14141a;
+        stroke-width: 1.5;
+      }
+      #gizmo .outline {
+        fill: none;
+        stroke: rgb(255 255 255 / 60%);
+        stroke-width: 1;
+        stroke-dasharray: 4 3;
+      }
+      #gizmo .arc {
+        fill: none;
+        stroke: #ffb347;
+        stroke-width: 3;
+      }
+      #gizmo .Spin {
+        fill: #ffb347;
+      }
+      #gizmo .Delete {
+        fill: #e5534b;
+      }
+      #gizmo .cross {
+        stroke: #fff;
+      }
+      #gizmo text {
+        stroke-width: 4;
+        paint-order: stroke;
+      }
+      #panel {
+        position: fixed;
+        top: 10px;
+        left: 10px;
+        width: 240px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: rgb(22 22 28 / 82%);
+        user-select: none;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      #stats {
+        margin: 0;
+        font: inherit;
+        line-height: 1.5;
+      }
+      #graph {
+        display: block;
+        width: 240px;
+        height: 60px;
+        margin: 8px 0 2px;
+      }
+      .legend {
+        color: #8a8a96;
+      }
+      .legend b {
+        font-weight: normal;
+      }
+      label {
+        display: block;
+        margin-top: 8px;
+      }
+      label span {
+        float: right;
+      }
+      input {
+        width: 100%;
+        margin: 4px 0 0;
+      }
+      .buttons {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 10px;
+      }
+      button {
+        padding: 4px 7px;
+        border: 0;
+        border-radius: 4px;
+        background: #3a3a46;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #4c4c5c;
+      }
+      #toggle {
+        position: fixed;
+        top: 10px;
+        right: 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <svg id="gizmo"></svg>
+    <div id="panel">
+      <pre id="stats">Loading…</pre>
+      <canvas id="graph" width="480" height="120"></canvas>
+      <div class="legend">
+        <b style="color: #8a8a96">▪ frame</b> <b style="color: #5fd38a">▪ gpu</b>, lines at 8.3
+        and 16.7 ms
+      </div>
+      <label>fill to <span id="limit-value"></span>
+        <input id="limit" type="range" min="10000" max="1000000" step="10000" />
+      </label>
+      <label>streams <span id="streams-value"></span>
+        <input id="streams" type="range" min="1" max="32" />
+      </label>
+      <div class="buttons">
+        <button data-key="a" id="mode">drag: push</button>
+        <button data-key=" ">pause</button>
+        <button data-key="n">step</button>
+        <button data-key="r">restart</button>
+        <button data-key="i">picture</button>
+        <button data-key="b">bins</button>
+        <button data-key="o">+ circle</button>
+        <button data-key="l">+ bar</button>
+      </div>
+      <div class="legend" style="margin-top: 8px">
+        keys: a mode · space · n · r · i · b · o · l · h hide<br />shift or right drag: add particles<br />click an
+        obstacle to edit it
+      </div>
+    </div>
+    <button data-key="h" id="toggle">h</button>
+    <script>
+      // Buttons are shortcuts for the keys handled in web.rs.
+      for (const button of document.querySelectorAll("button[data-key]")) {
+        button.addEventListener("click", () => {
+          button.blur();
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: button.dataset.key }));
+        });
+      }
+    </script>
+  </body>
+</html>

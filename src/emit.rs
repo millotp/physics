@@ -3,10 +3,9 @@
 //! batch. `dispatch` is the public entry point — physics calls it once per
 //! `emit_flow`.
 
-use glam::vec2;
+use glam::{vec2, Vec2};
 
 use crate::physics::{Physics, BORDER_PADDING, MAX_RADIUS};
-use crate::{HEIGHT, WIDTH};
 
 /// Active emit scene. Pick a variant to change the spawn pattern.
 pub const EMIT_SCENE: EmitScene = EmitScene::Stream;
@@ -16,7 +15,10 @@ pub const EMIT_SCENE: EmitScene = EmitScene::Stream;
 pub const EMIT_BATCHES_PER_SEC: f32 = 120.0;
 
 /// How particles are spawned each `emit_flow` call.
-#[allow(dead_code, reason = "variants are scene options selected via EMIT_SCENE")]
+#[allow(
+    dead_code,
+    reason = "variants are scene options selected via EMIT_SCENE"
+)]
 #[derive(Copy, Clone, Debug)]
 pub enum EmitScene {
     /// Original: one diagonal stream from `(200, 200)`.
@@ -84,7 +86,7 @@ fn two_crossing(physics: &mut Physics) {
                 return;
             }
             if !physics.try_add_object(
-                vec2(WIDTH as f32 - 200.0, 200.0 + off_y) + dir_r * space * j as f32,
+                vec2(physics.world.x - 200.0, 200.0 + off_y) + dir_r * space * j as f32,
                 dir_r * speed,
             ) {
                 return;
@@ -98,7 +100,7 @@ fn two_crossing(physics: &mut Physics) {
 /// fountain feels alive without wall-clock time.
 fn fountain(physics: &mut Physics, count: u32) {
     let speed = 1.0;
-    let origin = vec2(WIDTH as f32 * 0.5, HEIGHT as f32 - 200.0);
+    let origin = vec2(physics.world.x * 0.5, physics.world.y - 200.0);
     let sweep = (count as f32 * 0.05).sin() * 0.3;
     let half_cone: f32 = std::f32::consts::FRAC_PI_6;
     let n = 48;
@@ -120,7 +122,7 @@ fn pulse(physics: &mut Physics, count: u32) {
         return;
     }
     let speed = 1.0;
-    let center = vec2(WIDTH as f32 * 0.5, 200.0);
+    let center = vec2(physics.world.x * 0.5, 200.0);
     let n = 96;
     for k in 0..n {
         let ang = (k as f32) * std::f32::consts::TAU / (n as f32);
@@ -152,34 +154,64 @@ fn jitter(count: u32, k: u32, channel: u32) -> f32 {
     unit * 2.0 - 1.0
 }
 
-/// Stream: a narrow vertical column dropping from the top centre. 4 wide
-/// by 12 tall = 48 particles per batch, jittered for variation. Pairs
-/// well with path-following obstacle layouts where the entry point is
-/// fixed.
+/// Stream: narrow vertical columns dropping from the top, spread evenly across
+/// the world (a single one is centred). Each is 4 wide by 12 tall = 48
+/// particles per batch, jittered for variation.
 fn stream(physics: &mut Physics, count: u32) {
-    let speed = 1.0;
     let cols: u32 = 4;
     let rows: u32 = 12;
     let space = MAX_RADIUS * 2.0 + 0.5;
     let column_width = (cols - 1) as f32 * space;
-    let x0 = WIDTH as f32 * 0.5 - column_width * 0.5;
-    let y0 = BORDER_PADDING + 10.0;
+    for s in 0..physics.streams {
+        let center = physics.world.x * (s as f32 + 0.5) / physics.streams as f32;
+        let origin = vec2(center - column_width * 0.5, BORDER_PADDING + 10.0);
+        if !block(physics, count, s, origin, cols, rows) {
+            return;
+        }
+    }
+}
+
+/// One batch dropped around `center`, for adding particles by hand.
+pub fn brush(physics: &mut Physics, count: u32, center: Vec2) {
+    let n: u32 = 7;
+    let size = (n - 1) as f32 * (MAX_RADIUS * 2.0 + 0.5);
+    let margin = BORDER_PADDING + 5.0;
+    let max = physics.world - margin - size;
+    let origin = (center - size * 0.5).clamp(Vec2::splat(margin), max);
+    // A stream index no emitter uses, for independent jitter.
+    block(physics, count, 1000, origin, n, n);
+}
+
+/// Jittered grid of falling particles with its top-left corner at `origin`.
+/// Returns `false` once the world is full.
+fn block(
+    physics: &mut Physics,
+    count: u32,
+    stream: u32,
+    origin: Vec2,
+    cols: u32,
+    rows: u32,
+) -> bool {
+    let speed = 1.0;
+    let space = MAX_RADIUS * 2.0 + 0.5;
     for r in 0..rows {
         for c in 0..cols {
-            let k = r * cols + c;
+            let k = stream * cols * rows + r * cols + c;
             let jx = jitter(count, k, 0);
             let jy = jitter(count, k, 1);
             let jvx = jitter(count, k, 2);
             let jvs = jitter(count, k, 3);
-            let x = x0 + c as f32 * space + jx * space * 0.3;
-            let y = y0 + r as f32 * space + jy * 1.5;
-            let vx = jvx * 0.05 * speed;
-            let vy = speed * (1.0 + jvs * 0.1);
-            if !physics.try_add_object(vec2(x, y), vec2(vx, vy)) {
-                return;
+            let offset = vec2(
+                c as f32 * space + jx * space * 0.3,
+                r as f32 * space + jy * 1.5,
+            );
+            let vel = vec2(jvx * 0.05 * speed, speed * (1.0 + jvs * 0.1));
+            if !physics.try_add_object(origin + offset, vel) {
+                return false;
             }
         }
     }
+    true
 }
 
 /// Rain: one row of 48 particles across the top, falling roughly downward.
@@ -189,7 +221,7 @@ fn stream(physics: &mut Physics, count: u32) {
 fn rain(physics: &mut Physics, count: u32) {
     let speed = 1.0;
     let n: u32 = 48;
-    let span = WIDTH as f32 - 2.0 * BORDER_PADDING - 40.0;
+    let span = physics.world.x - 2.0 * BORDER_PADDING - 40.0;
     let step = span / (n - 1) as f32;
     let y0 = BORDER_PADDING + 10.0;
     for k in 0..n {
